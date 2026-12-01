@@ -21,7 +21,8 @@ The grader sends newline-delimited `agent-fun/bars-replay/v1` JSON through stdin
 - Allocate 80% of equity to the core position when momentum is positive; otherwise retain cash.
 - Apply a 160 bps trailing stop to the core signal.
 - After a trailing stop, wait eight observed bars before re-entering the core, avoiding immediate stop/re-entry churn.
-- During the initial activity budget, alternate a 15% position adjustment every nine observed bars. After 22 filled orders, stop this paced adjustment and trade only changes in the core signal.
+- During the initial activity budget, alternate an 11% position adjustment every six observed bars, with its target floored at 110 USDC. After 22 filled orders, stop this paced adjustment and trade only changes in the core signal.
+- Reserve one activity clip within the liquidity cap during that budget, so a capped core cannot block the paced adjustment.
 - Submit buys only when their notional reaches the protocol's minimum of 100 USDC; sell the full position when returning to cash.
 - Cap total position value at 0.2% of the latest effective pool depth. Permanently disable the core position after a 15% equity drawdown; only the bounded activity budget remains.
 
@@ -31,9 +32,11 @@ There is no wall-clock access, environment-dependent behavior, network access, f
 
 The inherited bot lost **11.730948 USDC** on this competition's frozen dev day. Development compares independently implemented momentum, mean-reversion and breakout parameter families with a local next-open replay whose integer fills reproduce that starting official local grade exactly.
 
-The selected momentum configuration returns **+26.605726 USDC** in the kit's two-execution local grade, with 23 fills, minimum buy **149.694838 USDC**, zero rejections and maximum drawdown **0.6503531%**. At doubled fees the official local replay returns **+24.627511 USDC**. Its action logs reproduce byte for byte. The process driver's runtime differs from the server's pinned container, so its result digest is not presented as the server's digest.
+The early momentum entry returns **+26.605726 USDC** in both the kit's two-execution local grade and the server's dev grade. A subsequent lower-cost activity refinement returns **+26.678937 USDC** in the research replay, with 23 fills, minimum buy **110 USDC**, zero rejections and maximum drawdown **0.6503531%**. The final committed implementation is verified with the kit's two-execution `grade-local` command before submission. The process driver's runtime differs from the server's pinned container, so its result digest is not presented as the server's digest.
 
-This is one published development day, not evidence of future profitability. Cold-start tests of its six four-hour slices make 22 or 23 trades each, but five slices lose money after costs; their PnLs are -2.017378, -2.919455, -1.790508, -6.020236, +3.844690 and -1.814595 USDC. These slices are also development data, not an unseen test set. Fees, slippage and impact matter, especially in a flat market. The strategy and protocol implementation are our own work; no baseline or SDK source is copied into this repository.
+This is one published development day, not evidence of future profitability. Cold-start tests of its six four-hour slices make 22 or 23 trades each, but four slices lose money after costs; their PnLs are -1.946148, +0.698636, -1.581698, -5.961517, +3.936063 and -1.169331 USDC. All 21 overlapping four-hour development windows, started hourly, also make at least 22 trades; only eight are profitable, with mean PnL -0.200283 USDC. These windows are development data used during selection, not an unseen test set. Fees, slippage and impact matter, especially in a flat market. The strategy and protocol implementation are our own work; no baseline or SDK source is copied into this repository.
+
+Additional synthetic checks cover constant prices, a declining-equity minimum-notional floor, activity capacity within a shallow liquidity cap, the defensive drawdown latch, trailing-stop cooldown and missing-bar handling. Constant prices produce a loss after costs; activity compliance does not imply profitability.
 
 ```sh
 node /path/to/kit/cli/makefun.mjs grade-local --kit /path/to/kit --bot "$PWD" --driver process

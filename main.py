@@ -11,8 +11,8 @@ DEFAULTS = {
     "exit_bps": 40,
     "stop_bps": 160,
     "core_bps": 8000,
-    "clip_bps": 1500,
-    "pace": 9,
+    "clip_bps": 1100,
+    "pace": 6,
     "activity_trades": 22,
     "risk_bps": 1500,
     "liquidity_divisor": 500,
@@ -124,19 +124,24 @@ class TrendScalper:
         self.entry_threshold = max(self.settings["entry_bps"], turnover_bps)
 
     def target_value(self, equity, depth):
-        weight = (
-            self.settings["core_bps"]
+        capacity = min(equity, depth // self.settings["liquidity_divisor"])
+        target = (
+            equity * self.settings["core_bps"] // 10000
             if self.bullish and not self.defensive
             else 0
         )
-        if self.filled_trades < self.settings["activity_trades"] and (
+        active = self.filled_trades < self.settings["activity_trades"]
+        clip = min(
+            capacity,
+            max(self.minimum * 110 // 100, equity * self.settings["clip_bps"] // 10000),
+        )
+        if active:
+            target = min(target, max(0, capacity - clip))
+        if active and (
             self.observed // self.settings["pace"]
         ) % 2:
-            weight += self.settings["clip_bps"]
-        weight = min(10000, weight)
-        target = equity * weight // 10000
-        liquidity_limit = depth // self.settings["liquidity_divisor"]
-        return min(target, liquidity_limit)
+            target += clip
+        return min(target, capacity)
 
     def rebalance_order(self, sequence, cash, quantity, position_value, target, close):
         base = {
