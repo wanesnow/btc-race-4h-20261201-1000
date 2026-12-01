@@ -5,15 +5,18 @@ import sys
 
 DEFAULTS = {
     "model": "momentum",
-    "fast": 16,
-    "slow": 48,
-    "entry_bps": 12,
-    "exit_bps": 20,
+    "fast": 8,
+    "slow": 64,
+    "entry_bps": 40,
+    "exit_bps": 40,
     "stop_bps": 160,
     "core_bps": 8000,
     "clip_bps": 1500,
     "pace": 9,
     "activity_trades": 22,
+    "risk_bps": 1500,
+    "liquidity_divisor": 500,
+    "cooldown": 8,
 }
 
 
@@ -40,6 +43,10 @@ class TrendScalper:
         self.high_water = 0
         self.observed = 0
         self.filled_trades = 0
+        self.highest_equity = 0
+        self.defensive = False
+        self.entry_threshold = self.settings["entry_bps"]
+        self.cooldown_remaining = 0
 
     def update_signal(self, close):
         prior_high = max(self.closes) if self.closes else close
@@ -57,6 +64,9 @@ class TrendScalper:
             )
         self.observed += 1
         self.high_water = max(self.high_water, close) if self.bullish else close
+        if self.cooldown_remaining:
+            self.cooldown_remaining -= 1
+            return
         if self.observed < self.settings["fast"]:
             return
         spread = 10000 * (self.fast_average / self.slow_average - 1)
@@ -64,21 +74,90 @@ class TrendScalper:
         retreat = 10000 * (close / self.high_water - 1)
         model = self.settings["model"]
         if model == "reversion":
-            enter = deviation < -self.settings["entry_bps"]
+            enter = deviation < -self.entry_threshold
             leave = deviation > self.settings["exit_bps"]
         elif model == "breakout":
             enter = close * 10000 > prior_high * (
-                10000 + self.settings["entry_bps"]
+                10000 + self.entry_threshold
             )
             leave = spread < -self.settings["exit_bps"]
         else:
-            enter = spread > self.settings["entry_bps"]
+            enter = spread > self.entry_threshold
             leave = spread < -self.settings["exit_bps"]
-        if self.bullish and (leave or retreat < -self.settings["stop_bps"]):
+        stopped = retreat < -self.settings["stop_bps"]
+        if self.bullish and (leave or stopped):
             self.bullish = False
+            if stopped:
+                self.cooldown_remaining = self.settings["cooldown"]
         elif not self.bullish and enter:
             self.bullish = True
             self.high_water = close
+
+    def account_values(self, account, close):
+        cash = int(account["cash_quote_units"])
+        quantity = sum(
+            int(position["qty"])
+            for position in account["positions"]
+            if position["symbol"] == self.symbol
+        )
+        position_value = quantity * close // self.value_divisor
+        equity = cash + position_value
+        self.highest_equity = max(self.highest_equity, equity)
+        if equity * 10000 <= self.highest_equity * (
+            10000 - self.settings["risk_bps"]
+        ):
+            self.defensive = True
+        return cash, quantity, position_value, equity
+
+    def liquidity_depth(self, bar):
+        depths = [int(value) for value in bar["c_depth"]]
+        product = 1
+        for depth in depths:
+            product *= depth
+        complement_sum = sum(product // depth for depth in depths)
+        return product // complement_sum
+
+    def update_cost_threshold(self, equity, depth):
+        core_notional = equity * self.settings["core_bps"] // 10000
+        impact_bps = (2 * core_notional * 10000 + depth - 1) // depth
+        turnover_bps = 2 * (self.fee_bps + self.slippage_bps) + impact_bps
+        self.entry_threshold = max(self.settings["entry_bps"], turnover_bps)
+
+    def target_value(self, equity, depth):
+        weight = (
+            self.settings["core_bps"]
+            if self.bullish and not self.defensive
+            else 0
+        )
+        if self.filled_trades < self.settings["activity_trades"] and (
+            self.observed // self.settings["pace"]
+        ) % 2:
+            weight += self.settings["clip_bps"]
+        weight = min(10000, weight)
+        target = equity * weight // 10000
+        liquidity_limit = depth // self.settings["liquidity_divisor"]
+        return min(target, liquidity_limit)
+
+    def rebalance_order(self, sequence, cash, quantity, position_value, target, close):
+        base = {
+            "client_id": "trade-" + str(sequence),
+            "symbol": self.symbol,
+            "max_slippage_bps": 200,
+        }
+        difference = target - position_value
+        if difference >= self.minimum:
+            spend = min(cash, difference)
+            if spend >= self.minimum:
+                return [dict(base, side="buy", notional_quote_units=str(spend))]
+        elif difference <= -self.minimum or (target == 0 and quantity):
+            sell_quantity = (
+                quantity
+                if target == 0
+                else min(quantity, (-difference * self.value_divisor + close - 1) // close)
+            )
+            if sell_quantity:
+                return [dict(base, side="sell", qty=str(sell_quantity))]
+        return []
 
     def orders(self, batch):
         self.filled_trades += sum(
@@ -92,44 +171,18 @@ class TrendScalper:
         if bar is None:
             return []
         close = int(bar["c"])
+        cash, quantity, position_value, equity = self.account_values(
+            batch["account"], close
+        )
+        depth = self.liquidity_depth(bar)
+        self.update_cost_threshold(equity, depth)
         self.update_signal(close)
         if self.observed < self.settings["fast"]:
             return []
-        account = batch["account"]
-        cash = int(account["cash_quote_units"])
-        quantity = sum(
-            int(position["qty"])
-            for position in account["positions"]
-            if position["symbol"] == self.symbol
+        target = self.target_value(equity, depth)
+        return self.rebalance_order(
+            batch["seq"], cash, quantity, position_value, target, close
         )
-        position_value = quantity * close // self.value_divisor
-        equity = cash + position_value
-        weight = self.settings["core_bps"] if self.bullish else 0
-        if self.filled_trades < self.settings["activity_trades"] and (
-            self.observed // self.settings["pace"]
-        ) % 2:
-            weight += self.settings["clip_bps"]
-        weight = min(10000, weight)
-        target = equity * weight // 10000
-        difference = target - position_value
-        base = {
-            "client_id": "trade-" + str(batch["seq"]),
-            "symbol": self.symbol,
-            "max_slippage_bps": 200,
-        }
-        if difference >= self.minimum:
-            spend = min(cash, difference)
-            if spend >= self.minimum:
-                return [dict(base, side="buy", notional_quote_units=str(spend))]
-        elif difference <= -self.minimum or (weight == 0 and quantity):
-            sell_quantity = (
-                quantity
-                if weight == 0
-                else min(quantity, (-difference * self.value_divisor + close - 1) // close)
-            )
-            if sell_quantity:
-                return [dict(base, side="sell", qty=str(sell_quantity))]
-        return []
 
 
 def main():
